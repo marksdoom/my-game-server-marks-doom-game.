@@ -1,26 +1,75 @@
 const WebSocket = require('ws');
-const wss = new WebSocket.Server({ port: 2567 });
+const http = require('http');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 2567;
 const rooms = new Map();
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200);
+    return res.end('Marks Doom server online');
+  }
+
+  res.writeHead(200);
+  res.end('Marks Doom multiplayer server');
+});
+
+const wss = new WebSocket.Server({ server });
 
 function makeCode() {
   return Math.random().toString(36).substring(2, 6).toUpperCase();
 }
 
+function makeUniqueCode() {
+  let code;
+  do {
+    code = makeCode();
+  } while (rooms.has(code));
+  return code;
+}
+
+function send(ws, data) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(data));
+  }
+}
+
 function broadcastRoom(room) {
-  const players = Array.from(room.clients).map(c => ({ name: c.playerName || 'Player' }));
+  const players = Array.from(room.clients).map(c => ({
+    id: c.playerId,
+    name: c.playerName || 'Player'
+  }));
+
   for (const client of room.clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(JSON.stringify({ type: 'room', code: room.code, mode: room.mode }));
-      client.send(JSON.stringify({ type: 'players', players }));
-    }
+    send(client, {
+      type: 'room',
+      code: room.code,
+      mode: room.mode,
+      gameMode: room.gameMode
+    });
+
+    send(client, {
+      type: 'players',
+      players
+    });
   }
 }
 
 function leaveCurrentRoom(ws) {
   if (!ws.room) return;
+
   const room = ws.room;
   room.clients.delete(ws);
   ws.room = null;
+
+  for (const client of room.clients) {
+    send(client, {
+      type: 'playerLeft',
+      id: ws.playerId
+    });
+  }
+
   if (room.clients.size === 0) {
     rooms.delete(room.code);
   } else {
@@ -28,47 +77,167 @@ function leaveCurrentRoom(ws) {
   }
 }
 
-wss.on('connection', (ws) => {
+function createRoom(mode, gameMode) {
+  const room = {
+    code: makeUniqueCode(),
+    mode: mode === 'private' ? 'private' : 'public',
+    gameMode: gameMode === 'vs' ? 'vs' : 'regular',
+    clients: new Set()
+  };
+
+  rooms.set(room.code, room);
+  return room;
+}
+
+function joinRoom(ws, room) {
+  if (!room || room.clients.size >= 8) {
+    send(ws, {
+      type: 'error',
+      message: 'ROOM NOT FOUND OR FULL'
+    });
+    return;
+  }
+
+  leaveCurrentRoom(ws);
+
+  room.clients.add(ws);
+  ws.room = room;
+
+  broadcastRoom(room);
+}
+
+wss.on('connection', ws => {
+  ws.playerId = crypto.randomUUID();
   ws.playerName = 'Player';
+  ws.room = null;
 
-  ws.on('message', (raw) => {
+  ws.on('message', raw => {
     let m;
-    try { m = JSON.parse(raw); } catch { return; }
 
-    if (m.type === 'hello') {
-      ws.playerName = (m.name || 'Player').slice(0, 18);
-      ws.send(JSON.stringify({ type: 'welcome' }));
+    try {
+      m = JSON.parse(raw);
+    } catch {
+      return;
     }
 
-    if (m.type === 'createRoom' || m.type === 'quickMatch') {
+    if (m.type === 'hello') {
+      ws.playerName = String(m.name || 'Player').slice(0, 18);
+
+      send(ws, {
+        type: 'welcome',
+        id: ws.playerId
+      });
+
+      return;
+    }
+
+    if (m.type === 'createRoom') {
       leaveCurrentRoom(ws);
-      let room = null;
-      if (m.type === 'quickMatch') {
-        for (const r of rooms.values()) {
-          if (r.mode === 'public' && r.clients.size < 8) { room = r; break; }
-        }
-      }
+
+      const room = createRoom(m.mode, m.gameMode);
+      joinRoom(ws, room);
+      return;
+    }
+
+    if (
+      m.type === 'quickMatchOrCreate' ||
+      m.type === 'quickMatch'
+    ) {
+      leaveCurrentRoom(ws);
+
+      const gameMode = m.gameMode === 'vs' ? 'vs' : 'regular';
+
+      let room = Array.from(rooms.values()).find(r =>
+        r.mode === 'public' &&
+        r.gameMode === gameMode &&
+        r.clients.size < 8
+      );
+
       if (!room) {
-        const code = makeCode();
-        room = { code, mode: m.mode || 'public', clients: new Set() };
-        rooms.set(code, room);
+        room = createRoom('public', gameMode);
       }
-      room.clients.add(ws);
-      ws.room = room;
-      broadcastRoom(room);
+
+      joinRoom(ws, room);
+      return;
+    }
+
+    if (m.type === 'joinPublicRoom') {
+      const code = String(m.code || '').trim().toUpperCase();
+      const room = rooms.get(code);
+
+      if (!room || room.mode !== 'public') {
+        send(ws, {
+          type: 'error',
+          message: 'PUBLIC ROOM NOT FOUND'
+        });
+        return;
+      }
+
+      if (room.gameMode !== (m.gameMode === 'vs' ? 'vs' : 'regular')) {
+        send(ws, {
+          type: 'error',
+          message: 'GAME MODE DOES NOT MATCH'
+        });
+        return;
+      }
+
+      joinRoom(ws, room);
+      return;
     }
 
     if (m.type === 'joinRoom') {
-      const code = (m.code || '').trim().toUpperCase();
+      const code = String(m.code || '').trim().toUpperCase();
       const room = rooms.get(code);
-      if (!room) {
-        ws.send(JSON.stringify({ type: 'error', message: 'ROOM NOT FOUND' }));
+
+      if (!room || room.mode !== 'private') {
+        send(ws, {
+          type: 'error',
+          message: 'PRIVATE ROOM NOT FOUND'
+        });
         return;
       }
-      leaveCurrentRoom(ws);
-      room.clients.add(ws);
-      ws.room = room;
-      broadcastRoom(room);
+
+      joinRoom(ws, room);
+      return;
+    }
+
+    if (m.type === 'state') {
+      if (!ws.room) return;
+
+      for (const client of ws.room.clients) {
+        if (client !== ws) {
+          send(client, {
+            type: 'state',
+            id: ws.playerId,
+            state: m.state
+          });
+        }
+      }
+
+      return;
+    }
+
+    if (m.type === 'hit') {
+      if (!ws.room) return;
+
+      const target = Array.from(ws.room.clients).find(
+        c => c.playerId === m.targetId
+      );
+
+      if (target && target !== ws) {
+        const damage = Math.max(
+          0,
+          Math.min(20, Number(m.damage) || 0)
+        );
+
+        send(target, {
+          type: 'hit',
+          from: ws.playerId,
+          damage
+        });
+      }
+
+      return;
     }
 
     if (m.type === 'leaveRoom') {
@@ -76,7 +245,11 @@ wss.on('connection', (ws) => {
     }
   });
 
-  ws.on('close', () => leaveCurrentRoom(ws));
+  ws.on('close', () => {
+    leaveCurrentRoom(ws);
+  });
 });
 
-console.log('Marks Doom server running at ws://localhost:2567');
+server.listen(PORT, () => {
+  console.log(`Marks Doom server running on port ${PORT}`);
+});
